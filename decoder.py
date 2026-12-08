@@ -1,6 +1,7 @@
 import argparse
 import base64
 import binascii
+import itertools
 import os
 import re
 import string
@@ -17,7 +18,7 @@ ENGLISH_FREQ = {
     'w': .024, 'f': .022, 'g': .020, 'y': .020, 'p': .019, 'b': .015, 'v': .010,
     'k': .008, 'j': .0015, 'x': .0015, 'q': .001, 'z': .0007,
 }
-#морзянка
+
 MORSE = {
     '.-': 'A', '-...': 'B', '-.-.': 'C', '-..': 'D', '.': 'E', '..-.': 'F',
     '--.': 'G', '....': 'H', '..': 'I', '.---': 'J', '-.-': 'K', '.-..': 'L',
@@ -113,7 +114,6 @@ class CTFDecoder:
             return 0.0
         counts = Counter(letters)
         chi = sum((counts.get(ch, 0) / n - f) ** 2 / f for ch, f in ENGLISH_FREQ.items())
-        # на малой выборке хи-квадрат даёт шум порядка 25/n - вычитаем его
         adjusted = max(0.0, chi - 25.0 / n)
         quality = max(0.0, 1.0 - adjusted / 0.8)
         non_space = len(text.replace(' ', '')) or 1
@@ -131,11 +131,9 @@ class CTFDecoder:
         return 0.25 * printable + 0.45 * quality + 0.30 * words
 
     def _passes_bruteforce(self, text: str, score: float) -> bool:
-        """Для переборных методов: нужен хороший балл И реальные английские слова."""
         return score >= 0.5 and self._word_ratio(text) >= 0.3
 
     def _is_plain_text(self, text: str) -> bool:
-        """Для структурных декодеров (base64, hex...) достаточно, что вышел печатный текст."""
         return len(text) >= 1 and self._printable_ratio(text) >= 0.95
 
     def _bytes_to_text(self, raw: bytes) -> Optional[str]:
@@ -219,7 +217,6 @@ class CTFDecoder:
                 decoded = self._bytes_to_text(func(data))
             except (binascii.Error, ValueError):
                 continue
-            # base85 принимает почти любые буквы, поэтому требуем «похоже на английский»
             if decoded and self._readability_score(decoded) >= 0.5:
                 results.append(self._make(name, decoded))
         return results
@@ -304,7 +301,6 @@ class CTFDecoder:
         return self._select([self._make('rot47', ''.join(out))], force)
 
     def decode_reverse(self, text: str, force: bool = False, **_) -> List[DecodeResult]:
-        # частоты букв при развороте не меняются, поэтому важны именно слова
         return self._select([self._make('reverse', text[::-1])], force)
 
     def _xor_input_bytes(self, text: str) -> bytes:
@@ -330,6 +326,30 @@ class CTFDecoder:
             cands.append(self._make('xor_multi_byte',
                                     dec.decode('utf-8', errors='replace'),
                                     key=kb.decode('utf-8', errors='replace')))
+        return self._select(cands, force)
+
+    def decode_xor_bruteforce_with_length(self, text: str, key_length: int = 1, force: bool = False, **_) -> List[DecodeResult]:
+        data = self._xor_input_bytes(text)
+        if not data or key_length < 1:
+            return []
+        
+        if key_length > 3:
+            print("\n[WARN] Длина XOR ключа > 3 байт. Перебор может занять очень много времени!")
+
+        cands = []
+        # Перебираем все возможные комбинации байтов для ключа заданной длины
+        for key_bytes in itertools.product(range(256), repeat=key_length):
+            kb = bytes(key_bytes)
+            dec = bytes(b ^ kb[i % len(kb)] for i, b in enumerate(data)).decode('utf-8', errors='replace')
+            
+            # Быстрая фильтрация: если много непечатных символов, сразу отбрасываем
+            if self._printable_ratio(dec) < 0.9:
+                continue
+                
+            score = self._readability_score(dec)
+            if score > 0.3: # Отсекаем совсем уж мусорные варианты
+                cands.append(self._make('xor_bruteforce_len', dec, key=kb.hex()))
+                
         return self._select(cands, force)
 
     @staticmethod
@@ -360,6 +380,26 @@ class CTFDecoder:
                 cands.append(self._make('vigenere', dec, key=k.upper()))
         return self._select(cands, force)
 
+    def decode_vigenere_bruteforce_with_length(self, text: str, key_length: int = 1, force: bool = False, **_) -> List[DecodeResult]:
+        if sum(c in string.ascii_letters for c in text) < 10:
+            return []
+            
+        if key_length > 3:
+            print("\n[WARN] Перебор Виженера длиной > 3 может занять очень много времени!")
+
+        letters = string.ascii_uppercase
+        cands = []
+
+        for key_tuple in itertools.product(letters, repeat=key_length):
+            key = ''.join(key_tuple)
+            dec = self._vigenere(text, key)
+            
+            score = self._readability_score(dec)
+            if score > 0.3:
+                cands.append(self._make('vigenere_bruteforce_len', dec, key=key))
+                
+        return self._select(cands, force)
+
     # --------------------------- управление ---------------------------
     def decode_with_choice(self, text: str, choice: str, key: Optional[str] = None):
         mapping = {
@@ -369,6 +409,8 @@ class CTFDecoder:
             '9': self.decode_reverse, '10': self.decode_base32,
             '11': self.decode_base16, '12': self.decode_vigenere,
             '13': self.decode_base85, '14': self.decode_rot47,
+            '15': self.decode_xor_bruteforce_with_length,
+            '16': self.decode_vigenere_bruteforce_with_length,
             '0': self.auto_decode,
         }
         func = mapping.get(choice)
@@ -376,6 +418,14 @@ class CTFDecoder:
             return []
         if choice == '0':
             return func(text)
+            
+        if choice in ('15', '16'):
+            try:
+                key_len = int(key) if key else 1
+            except ValueError:
+                key_len = 1
+            return func(text, key_length=key_len, force=True)
+            
         return func(text, force=True, key=key)
 
     def auto_decode(self, text: str, max_depth: int = 4, max_results: int = 15, **_):
@@ -404,7 +454,6 @@ class CTFDecoder:
                         results.append(r)
                         if r.flags:
                             return True
-                        # структурные раскручиваем всегда, переборные - только лучший вариант
                         if depth + 1 < max_depth and (is_structural or idx == 0):
                             if walk(r.result, r.chain, depth + 1):
                                 return True
@@ -430,9 +479,12 @@ class ConsoleUI:
     CIPHERS = {
         '1': 'base64', '2': 'hex', '3': 'binary', '4': 'caesar / rot',
         '5': 'atbash', '6': 'url encoding', '7': 'morse code',
-        '8': 'xor (bruteforce)', '9': 'reverse', '10': 'base32',
-        '11': 'base16', '12': 'vigenere', '13': 'base85 / ascii85',
-        '14': 'rot47', '0': 'автоопределение + цепочки + поиск флага',
+        '8': 'xor (перебор популярных ключей)', '9': 'reverse', '10': 'base32',
+        '11': 'base16', '12': 'vigenere (перебор популярных ключей)', 
+        '13': 'base85 / ascii85', '14': 'rot47',
+        '15': 'xor (полный перебор по длине ключа)', 
+        '16': 'vigenere (полный перебор по длине ключа)',
+        '0': 'автоопределение + цепочки + поиск флага',
     }
     YES = ('y', 'yes', 'д', 'да')
 
@@ -544,13 +596,18 @@ class ConsoleUI:
                     continue
                 if mode == '1':
                     self.show_menu()
-                    choice = input("\nВыберите номер метода (0-14): ").strip()
+                    choice = input("\nВыберите номер метода (0-16): ").strip()
                     if choice not in self.CIPHERS:
                         print("[ERROR] Неверный выбор метода!")
                         continue
+                    
                     key = None
                     if choice in ('8', '12'):
                         key = input("Известный ключ (Enter - перебор популярных): ").strip() or None
+                    elif choice in ('15', '16'):
+                        msg = "Введите длину ключа (1-2): " if choice == '15' else "Введите длину ключа (1-3): "
+                        key = input(msg).strip() or "1"
+                        
                     self.display(self.dec.decode_with_choice(text, choice, key),
                                  self.CIPHERS[choice])
                 else:
@@ -598,10 +655,22 @@ def selftest() -> bool:
     vig = CTFDecoder._vigenere("meet me at the secret place tonight", "SECRET", decrypt=False)
     res = d.decode_vigenere(vig)
     check("vigenere", bool(res) and res[0].key == "SECRET")
+    
+    # Тест полного перебора Виженера
+    vig2 = CTFDecoder._vigenere("the secret message is hidden here", "KEY", decrypt=False)
+    res2 = d.decode_vigenere_bruteforce_with_length(vig2, key_length=3, force=True)
+    check("vigenere (bruteforce len=3)", bool(res2) and any(r.key == "KEY" for r in res2))
 
     xor_hex = bytes(b ^ 0x2a for b in b"the secret flag is hidden here").hex()
     res = d.decode_xor_bruteforce(xor_hex)
     check("xor single byte", bool(res) and res[0].key == "2a")
+    
+    # Тест полного перебора XOR
+    data = b"the secret flag is hidden here"
+    xor_key = b"\x0f\x2a"
+    xor_hex2 = bytes(b ^ xor_key[i % 2] for i, b in enumerate(data)).hex()
+    res3 = d.decode_xor_bruteforce_with_length(xor_hex2, key_length=2, force=True)
+    check("xor (bruteforce len=2)", bool(res3) and any(r.key == "0f2a" for r in res3))
 
     d.set_flag_format("flag")
     chain = base64.b64encode(b"flag{chain_works}".hex().encode()).decode()
